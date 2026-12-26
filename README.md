@@ -6,6 +6,8 @@
 
 深澜校园网登录脚本 Go 语言版。GO 语言可以直接交叉编译出 mips 架构可执行程序（路由器）（主流平台更不用说了），从而免除安装环境。
 
+> **按线路守护 · 1226版** 基于上游 v1.6.8。新增[按线路检测和重连](#按线路检测和重连)，支持 Ping、HTTP(S) 和在线／离线双周期。OpenWrt 用户请看 [IPK 安装、升级和构建](openwrt/IPK.md) 与 [LuCI 配置示例](openwrt/README.md#配置示例)。上方徽章和下方原有下载、镜像地址指向上游，使用新功能需构建本分支或使用配套试用包。
+
 > 主要登录逻辑来自： https://github.com/coffeehat/BIT-srun-login-script
 
 > Openwrt 可以参考 [immortalwrt/packages/net/bitsrunlogin-go](https://github.com/immortalwrt/packages/tree/master/net/bitsrunlogin-go) 添加构建配置文件。单独复制文件夹、添加源或直接使用 [immortalwrt](https://github.com/immortalwrt/immortalwrt) 编译固件，选择 application / [luci-app-bitsrunlogin-go](https://github.com/immortalwrt/luci/tree/master/applications/luci-app-bitsrunlogin-go)
@@ -58,11 +60,16 @@ settings:
     skip_cert_verify: false #跳过证书有效校验
     timeout: 5 #网络请求超时时间（秒，正整数）
     interfaces: "" #网卡名称正则（注意转义），如：eth0\.[2-3]，不为空时为多网卡模式
-    interfaces_interval: 0 # 秒，多网卡模式切换网卡时触发的等待时间
+    interfaces_interval: 0 # 秒，守护模式下切换网卡时两次检查开始时间的最小间隔，0 允许并行
     dns_server: "" # 指定 DNS 服务器（如 114.114.114.114），留空使用系统默认
   guardian: #守护模式（后台常驻）
-    enable: false 
-    duration: 300 #网络检查周期（秒，正整数）
+    enable: false
+    duration: 300 # 在线检查间隔（秒，正整数）
+    offline_duration: 0 # 离线检查间隔（秒），0 或省略时沿用 duration
+    probe_address: "" # 空值直接查询深澜，IPv4 用 Ping，HTTP(S) 地址用 GET
+    probe_status: 204 # HTTP(S) 探测期望的响应码，200 到 299
+    down: 1 # 连续探测失败多少次后检查是否需要重新登录
+    up: 1 # 启动和断线后连续探测成功多少次才切回在线间隔
   backoff: # 积分退避
     enable: false # 开启后同时对所有运行模式生效，作用于登录失败的重试
     max_retries: 0 # 为 0 时无限重试直至成功
@@ -102,7 +109,49 @@ settings:
 
 运营商类型在原网页会被自动附加在账号后，请把 `@` 后面的部分填入 `user_type`，没有则留空（删掉默认的）
 
-## :minidisc: 运行时间线
+## 按线路检测和重连
+
+单网卡只需调整 `settings.guardian`。下面的例子让两张网卡各自计时。将示例 IP 换成你所在网络上**登录后可达、未登录时不可达**的稳定目标。保留原有的登录参数。
+
+```yaml
+settings:
+  basic:
+    interfaces: '^eth0\.[23]$'
+    interfaces_interval: 0
+    timeout: 3
+  guardian:
+    enable: true
+    duration: 60
+    offline_duration: 5
+    probe_address: 223.5.5.5
+    down: 2
+    up: 2
+    interfaces:
+      eth0.3:
+        duration: 120
+        offline_duration: 10
+        probe_address: 119.29.29.29
+```
+
+| 情况 | eth0.2 | eth0.3 |
+| --- | --- | --- |
+| 稳定在线 | 60 秒后再查 | 120 秒后再查 |
+| 第一次探测失败 | 5 秒后复查 | 10 秒后复查 |
+| 连续失败两次 | 查深澜状态，未登录才认证 | 同样处理，互不等待 |
+| 掉线后开始恢复 | 连续两次成功后回到 60 秒 | 连续两次成功后回到 120 秒 |
+
+间隔从本轮结束开始计算。**首次发现掉线仍可能要等一个在线周期**。若希望在几十秒内发现掉线，请相应缩短在线间隔。登录接口返回成功后，仍按离线间隔等待外网探测通过。探测失败但深澜显示已登录时不会重复提交密码。
+
+- `settings.basic.interfaces` 是选择设备的正则表达式。`settings.guardian.interfaces` 用准确的设备名覆盖六项探测参数，不会额外启用网卡。`settings.interface_forms` 仍单独管理各网卡的登录参数。未配置正则时，可用 `--interface eth0.2` 固定一张网卡。
+- 网卡缺失、关闭或无 IPv4 地址时，守护模式暂停该线路，避免误走默认出口。按各策略中最短的检查间隔扫描本机网卡，恢复或换 IP 后重新检查。扫描本机不产生外网请求。Linux 下按设备及源 IP 绑定，其他平台的绑定能力依系统而异。
+- IPv4 探测调用系统 `ping`，每轮发一个包。若校园网放行未认证的 Ping，或目标禁 Ping，建议改用能稳定返回 204 的 HTTP(S) 地址并设置 `probe_status: 204`。程序不跟随重定向，不发送登录自定义头，不使用环境代理，也不对探测关闭证书验证。返回登录页的 200 会被视为失败。请勿用登录页本身作为目标。
+- `timeout` 限制单次请求或 Ping，守护模式下未设时取 5 秒。显式指定的外部 `dns_server` 随网卡绑定，回环 DNS 走本机，留空使用原系统解析方式。
+- 探测通过时跳过登录流程。启用 DDNS 时仍会查询内网 IP。启用 `backoff` 后单条线路登录出错可推迟下次认证，探测继续进行。没有配置探测地址时沿用深澜状态和登录结果判定，成功用在线间隔，失败用离线间隔，已启用的登录退避优先。`down` 和 `up` 只作用于外网探测。
+- 只填写旧的 `duration` 时不发外部探测，两个间隔相同。关闭守护模式仍执行原有的单次登录。新功能不改路由表，不依赖安装 mwan3。
+
+实现参考 [OpenWrt 的 mwan3track](https://github.com/openwrt/packages/blob/master/net/mwan3/files/usr/sbin/mwan3track)。此处把故障确认、持续离线与恢复确认合并使用 `offline_duration`，每条线路只需配置一个目标。开调试日志可按 `interface` 查看状态变化和下一次等待时间。
+
+## :minidisc: 原登录流程时间线
 
 ![Timeline](assets/timeline.png)
 

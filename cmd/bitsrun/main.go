@@ -1,12 +1,18 @@
 package main
 
 import (
+	"context"
+	"os"
+	"os/signal"
+	"syscall"
+
 	"github.com/Mmx233/BitSrunLoginGo/internal/config"
 	"github.com/Mmx233/BitSrunLoginGo/internal/config/keys"
 	"github.com/Mmx233/BitSrunLoginGo/internal/login"
 )
 
 func main() {
+	config.Init()
 	logger := config.Logger
 	if config.Settings.Basic.Interfaces != "" {
 		logger.Infoln("[多网卡模式]")
@@ -14,7 +20,9 @@ func main() {
 
 	if config.Settings.Guardian.Enable {
 		//进入守护模式
-		login.Guardian(logger.WithField(keys.LogComponent, "guard"))
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		login.Guardian(ctx, logger.WithField(keys.LogComponent, "guard"))
 	} else {
 		//执行单次流程
 		err := login.Login(login.Conf{

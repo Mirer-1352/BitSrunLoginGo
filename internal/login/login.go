@@ -19,7 +19,6 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-var ipLast string
 var debugTip sync.Once
 
 type Conf struct {
@@ -28,7 +27,7 @@ type Conf struct {
 }
 
 // resolveInterface 解析 -i 指定的网卡，失败时返回 nil 以回退到默认网卡。
-// 每个登录周期都重新解析，保证网卡 IP 变化后能被感知。
+// 仅供单次登录使用。守护模式下指定网卡不可用时等待该网卡恢复。
 func resolveInterface(logger log.FieldLogger, name string) *tools.Eth {
 	netEth, err := net.InterfaceByName(name)
 	if err != nil {
@@ -137,34 +136,71 @@ type SingleConf struct {
 }
 
 func Single(conf SingleConf) error {
+	s := newSession(context.Background(), conf)
+	defer s.client.CloseIdleConnections()
 	if config.Settings.Backoff.Enable {
-		return backoff.NewInstance(func(ctx context.Context) error {
-			return doLogin(conf)
-		}, config.BackoffConfig).Run(context.TODO())
+		return backoff.NewInstance(s.login, config.BackoffConfig).Run(context.Background())
 	}
-	return doLogin(conf)
+	return s.login(context.Background())
 }
 
-func doLogin(conf SingleConf) error {
+type session struct {
+	SingleConf
+	client *http.Client
+	lastIP string
+}
+
+func newSession(ctx context.Context, conf SingleConf) *session {
 	if conf.Form == nil || conf.Meta == nil {
 		panic("login: Form and Meta must not be nil")
 	}
+	return &session{SingleConf: conf, client: http_client.CreateClientFromEth(ctx, conf.Eth)}
+}
 
-	logger := conf.Logger
-
-	// 登录配置初始化
-	httpClient := http_client.ClientSelect(conf.Eth)
-	srunClient := srun.New(&srun.Conf{
-		Logger: logger,
+func (s *session) portal() *srun.Srun {
+	return srun.New(&srun.Conf{
+		Logger: s.Logger,
 		Https:  config.Settings.Basic.Https,
 		LoginInfo: srun.LoginInfo{
-			Form: *conf.Form,
-			Meta: *conf.Meta,
+			Form: *s.Form,
+			Meta: *s.Meta,
 		},
-		Client:       httpClient,
+		Client:       s.client,
 		CustomHeader: config.Settings.CustomHeader,
 	})
+}
 
+func (s *session) updateDDNS(ip string) {
+	if ddns(s.Logger, ip, s.client) == nil {
+		s.lastIP = ip
+	}
+}
+
+// 外网探测通过时，仅在启用 DDNS 后查询内网 IP，不走认证流程。
+func (s *session) refreshDDNS() {
+	portal := s.portal()
+	online, ip, err := portal.LoginStatus()
+	if online == nil || !*online {
+		s.Logger.Debugln("DDNS 无法确认登录状态", err)
+		return
+	}
+	if ip == nil {
+		addr, err := portal.Api.NewDetector().DetectIp()
+		if err != nil {
+			s.Logger.Warnln("DDNS 获取客户端 IP 失败", err)
+			return
+		}
+		ip = &addr
+	}
+	if *ip != s.lastIP {
+		s.updateDDNS(*ip)
+	}
+}
+
+func (s *session) login(ctx context.Context) error {
+	conf := s.SingleConf
+	logger := conf.Logger
+	srunClient := s.portal()
 	srunDetector := srunClient.Api.NewDetector()
 
 	// Reality 与 Acid
@@ -256,15 +292,16 @@ func doLogin(conf SingleConf) error {
 	if *online {
 		_Println("已登录~")
 
-		if config.Settings.DDNS.Enable && config.Settings.Guardian.Enable && ipLast != clientIp {
-			if ddns(logger, clientIp, httpClient) == nil {
-				ipLast = clientIp
-			}
+		if config.Settings.DDNS.Enable && config.Settings.Guardian.Enable && s.lastIP != clientIp {
+			s.updateDDNS(clientIp)
 		}
 
 		return nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	logger.Infoln("检测到用户未登录，开始尝试登录...")
 
 	if err = srunClient.DoLogin(loginIp); err != nil {
@@ -274,7 +311,7 @@ func doLogin(conf SingleConf) error {
 	logger.Infoln("登录成功~")
 
 	if config.Settings.DDNS.Enable {
-		_ = ddns(logger, clientIp, httpClient)
+		s.updateDDNS(clientIp)
 	}
 
 	return nil

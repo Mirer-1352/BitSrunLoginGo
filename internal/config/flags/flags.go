@@ -15,7 +15,7 @@ var (
 	AutoEnc   bool
 )
 
-func init() {
+func Parse() {
 	flag.StringVar(&Path, "config", "Config.yaml", "config path")
 
 	flag.StringVar(&Interface, "interface", "", "specify the eth name")

@@ -1,18 +1,16 @@
 package http_client
 
 import (
-	"crypto/tls"
+	"net"
+	"syscall"
+
 	"github.com/Mmx233/BitSrunLoginGo/internal/config"
 	"github.com/Mmx233/BitSrunLoginGo/tools"
-	"net"
-	"net/http"
-	"syscall"
 )
 
-func CreateClientFromEth(eth *tools.Eth) *http.Client {
+func boundDialer(eth *tools.Eth) *net.Dialer {
 	dialer := net.Dialer{
-		Timeout:  config.Timeout,
-		Resolver: newResolver(),
+		Timeout: config.Timeout,
 	}
 	if eth != nil {
 		dialer.LocalAddr = eth.Addr
@@ -32,13 +30,5 @@ func CreateClientFromEth(eth *tools.Eth) *http.Client {
 		}
 	}
 
-	return &http.Client{
-		Transport: &http.Transport{
-			DialContext:         dialer.DialContext,
-			TLSHandshakeTimeout: config.Timeout,
-			TLSClientConfig:     &tls.Config{InsecureSkipVerify: config.Settings.Basic.SkipCertVerify},
-			Proxy:               http.ProxyFromEnvironment,
-		},
-		Timeout: config.Timeout,
-	}
+	return &dialer
 }

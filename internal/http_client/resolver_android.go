@@ -23,7 +23,7 @@ func platformResolver() *net.Resolver {
 	if len(servers) == 0 {
 		return nil
 	}
-	return resolverFromServers(servers)
+	return resolverFromServers(servers, nil)
 }
 
 // parseResolvConf 解析 resolv.conf，提取 nameserver 条目并补全端口。

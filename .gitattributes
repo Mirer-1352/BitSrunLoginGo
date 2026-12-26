@@ -1,0 +1,2 @@
+/openwrt/files/** text eol=lf
+/openwrt/*.sh text eol=lf

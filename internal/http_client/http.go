@@ -2,30 +2,50 @@ package http_client
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"net/http"
+	"strings"
 
 	"github.com/Mmx233/BitSrunLoginGo/internal/config"
 	"github.com/Mmx233/BitSrunLoginGo/tools"
 )
 
-// newResolver 选择 DNS 解析器，优先使用配置 dns_server
-func newResolver() *net.Resolver {
+func newDialer(eth *tools.Eth) *net.Dialer {
+	d := boundDialer(eth)
 	if server := config.Settings.Basic.DNSServer; server != "" {
-		return resolverFromServers([]string{ensureDNSPort(server)})
+		if !config.Settings.Guardian.Enable {
+			eth = nil
+		}
+		d.Resolver = resolverFromServers([]string{ensureDNSPort(server)}, eth)
+	} else {
+		d.Resolver = platformResolver()
 	}
-	return platformResolver()
+	return d
+}
+
+// 外部 DNS 查询与 HTTP 走同一网卡。路由器本机的回环解析服务保留本地路由。
+func dnsDialer(eth *tools.Eth, network, server string) *net.Dialer {
+	host, _, _ := net.SplitHostPort(server)
+	if strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback() {
+		eth = nil
+	}
+	d := boundDialer(eth)
+	if eth != nil && strings.HasPrefix(network, "udp") {
+		d.LocalAddr = &net.UDPAddr{IP: eth.IP()}
+	}
+	return d
 }
 
 // resolverFromServers 构造将查询定向到指定 DNS 服务器的解析器，
 // 按顺序尝试直到某个可用。调用方需保证 servers 非空。
-func resolverFromServers(servers []string) *net.Resolver {
+func resolverFromServers(servers []string, eth *tools.Eth) *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			dialer := net.Dialer{Timeout: config.Timeout}
 			var err error
 			for _, server := range servers {
+				dialer := dnsDialer(eth, network, server)
 				var conn net.Conn
 				if conn, err = dialer.DialContext(ctx, network, server); err == nil {
 					return conn, nil
@@ -44,37 +64,35 @@ func ensureDNSPort(addr string) string {
 	return addr
 }
 
-// _DefaultClient 无网卡绑定的客户端，用于未指定网卡的情况
-var _DefaultClient *http.Client
-
-// ethClient 记录某个网卡当前绑定的 IP 及对应客户端
-type ethClient struct {
-	addr   string
-	client *http.Client
-}
-
-// _EthClientMap 以网卡名为 key 缓存绑定了具体网卡的客户端。
-// 每个网卡仅保留一个条目，IP 变化时重建，避免继续绑定已失效的旧地址。
-var _EthClientMap map[string]*ethClient
-
-func init() {
-	_DefaultClient = CreateClientFromEth(nil)
-	_EthClientMap = make(map[string]*ethClient)
-}
-
-func ClientSelect(eth *tools.Eth) *http.Client {
-	if eth == nil {
-		return _DefaultClient
+// 每条线路持有自己的连接池，地址变更时由守护进程关闭并重建。
+func CreateClientFromEth(ctx context.Context, eth *tools.Eth) *http.Client {
+	dialer := newDialer(eth)
+	transport := &http.Transport{
+		DialContext:         dialer.DialContext,
+		TLSHandshakeTimeout: config.Timeout,
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: config.Settings.Basic.SkipCertVerify},
 	}
-	addr := eth.Addr.String()
-	if c, ok := _EthClientMap[eth.Name]; ok {
-		if c.addr == addr {
-			return c.client
-		}
-		// 网卡 IP 已变化，关闭旧连接并重建客户端
-		c.client.CloseIdleConnections()
+	if eth == nil || !config.Settings.Guardian.Enable {
+		transport.Proxy = http.ProxyFromEnvironment
 	}
-	client := CreateClientFromEth(eth)
-	_EthClientMap[eth.Name] = &ethClient{addr: addr, client: client}
+	client := &http.Client{Transport: transport, Timeout: config.Timeout}
+	if ctx.Done() != nil {
+		client.Transport = &lineTransport{transport, ctx}
+	}
 	return client
+}
+
+// 探测必须直连目标，不复用旧连接，不继承登录服务器的证书例外或请求头。
+func NewProbeClient(eth *tools.Eth) *http.Client {
+	dialer := newDialer(eth)
+	return &http.Client{
+		Timeout: config.Timeout,
+		Transport: &http.Transport{
+			DialContext:       dialer.DialContext,
+			DisableKeepAlives: true,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }

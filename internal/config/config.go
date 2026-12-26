@@ -27,7 +27,9 @@ var (
 	Timeout time.Duration
 )
 
-func init() {
+// Init 由命令行入口调用。导入配置包时不解析命令行或创建文件。
+func Init() {
+	flags.Parse()
 	initLogPre()
 
 	logger := Logger.WithField(keys.LogComponent, "init")
@@ -62,6 +64,9 @@ func init() {
 	Form = &fileConf.Form
 	Meta = &fileConf.Meta
 	Settings = &fileConf.Settings
+	if err = Settings.validateGuardian(); err != nil {
+		logger.Fatalln("守护配置无效：", err)
+	}
 	Timeout = time.Duration(Settings.Basic.Timeout) * time.Second
 
 	// flag 配置覆写
@@ -77,11 +82,6 @@ func init() {
 }
 
 type (
-	GuardianConf struct {
-		Enable   bool `json:"enable" yaml:"enable"`
-		Duration uint `json:"duration" yaml:"duration"`
-	}
-
 	BackoffConf struct {
 		Enable          bool `json:"enable" yaml:"enable"`
 		MaxRetries      uint `json:"max_retries" yaml:"max_retries"`

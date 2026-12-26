@@ -24,7 +24,12 @@ var defaultConfig = ConfFromFile{
 			Timeout: 5,
 		},
 		Guardian: GuardianConf{
-			Duration: 300,
+			GuardianPolicy: GuardianPolicy{
+				Duration:    300,
+				ProbeStatus: 204,
+				Down:        1,
+				Up:          1,
+			},
 		},
 		Log: LogConf{
 			FilePath: "./",
